@@ -27,7 +27,6 @@ class OrganizersListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         qs = Organizer.objects.filter(user=self.request.user)
-        print(qs, self.request.user)
         return qs
 
     def perform_create(self, serializer):

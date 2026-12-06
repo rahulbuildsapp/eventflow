@@ -114,7 +114,6 @@ class UserRegistrationApiView(APIView):
     @transaction.atomic
     def post(self, request, *args, **kwargs):
         data = request.data
-        print(data)
         user_groups = Group.objects.filter(name='User Group').first() or Group.objects.first()
         staff_groups = Group.objects.filter(name='Staff Group').first() or Group.objects.last()
         if data:
@@ -162,7 +161,6 @@ class UserLoginApiView(APIView):
         # print(data)
         try:
             res = validate_user(data)
-            print(res)
 
             user_name = None
             recipient_email = None
@@ -185,7 +183,6 @@ class UserLoginApiView(APIView):
                 {"status": "success", "data": res}, status=status.HTTP_200_OK
             )
         except Exception as e:
-            print("here", e)
             return Response(
                 {"status": "error", "msg": str(e)},
                 status=status.HTTP_401_UNAUTHORIZED,

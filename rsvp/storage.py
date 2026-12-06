@@ -25,7 +25,6 @@ class SupabaseStorage(Storage):
             raise IOError(f"Failed to download file from Supabase: {e}")
 
     def _save(self, name, content):
-        print(self.bucket_name)
         try:
             with content as file:
                 file_content = file.read()

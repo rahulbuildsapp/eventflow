@@ -60,7 +60,6 @@ def user_login(request):
                 return redirect("user-login")
 
         user = authenticate(request, username=username_or_email, password=password)
-        print('user--', user)
         if user is not None:
             login(request, user)
             messages.success(request, "Login successful!")

@@ -6,7 +6,6 @@ from rest_framework.permissions import IsAuthenticated
 class CustomSchemaGenerator(SchemaGenerator):
     def get_endpoints(self, request):
         endpoints = super().get_endpoints(request)
-        print(endpoints)
         # Remove authentication endpoints if the user is authenticated
         if request.user and request.user.is_authenticated:
             endpoints = [endpoint for endpoint in endpoints if 'auth' not in endpoint[0]]

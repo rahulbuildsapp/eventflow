@@ -1,140 +1,103 @@
 # EventFlow
 
-**Paid ticketing for organizers — where the money and the inventory have to agree.**
+Paid event ticketing for organizers — where the money and the inventory have to agree.
 
-[Live demo](https://eventflow-gray.vercel.app) · Django 5 · DRF · PostgreSQL · Redis · Celery · Stripe · React
+Publish an event, define ticket types, process payments via Stripe, issue QR-coded tickets, scan attendees in at the door, and track live sales metrics. Built around the two hardest problems in ticketing: **preventing overselling under concurrent load** and **handling duplicate or out-of-order payment webhooks**.
 
-EventFlow lets an organizer publish an event, define ticket types, sell them, take payment,
-issue a QR ticket, scan people in at the door, and watch the numbers. The interesting part is
-not the CRUD. It is that two people can hit *Buy* on the last seat at the same time, and a Stripe
-webhook can arrive twice.
+[Django 5](https://www.djangoproject.com/) · [DRF](https://www.django-rest-framework.org/) · [PostgreSQL](https://www.postgresql.org/) · [Redis](https://redis.io/) · [Celery](https://docs.celeryq.dev/) · [Stripe](https://stripe.com/) · Bootstrap 5
 
----
+## Engineering Highlights
 
-## The two failures this project is built around
+* **Concurrency-safe inventory:** Locks `TicketType` rows with PostgreSQL `SELECT ... FOR UPDATE` in deterministic ID order during checkout fulfillment, validating all line items before decrementing inventory or creating RSVPs.
+* **Idempotent checkout & webhooks:** Forwards an `Idempotency-Key` to Stripe Checkout (with a per-user/cart fallback) and claims `PENDING` transactions under `select_for_update()` in Celery so replayed `checkout.session.completed` webhooks exit safely without double-issuing tickets.
+* **1:1 QR ticket binding:** Binds each generated `QRCode` (`segno`) `OneToOne` to a confirmed `Transaction` encoding the ticket check-in URL, alongside WeasyPrint PDF ticket rendering.
+* **Async queues & denormalized analytics:** Separates checkout/refunds (`default`), ticket emails (`emails`), and heavy rendering (`heavy`) across Celery queues backed by Redis, while keeping `EventAnalytics` and `TicketTypeAnalytics` counters updated off the request path.
 
-**Selling the same seat twice.** Decrementing `quantity_available` after a payment is a race
-with your own checkout. Inventory is instead locked and decremented inside the transaction that
-creates the RSVP:
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full locking model, webhook state machine, and queue layout.
 
-```python
-with transaction.atomic():
-    ticket_type = self.event.tickettype_set.select_for_update().first()
-    if ticket_type.quantity_available >= self.ticket_qty:
-        ticket_type.quantity_available -= self.ticket_qty
-        ticket_type.save(update_fields=["quantity_available"])
-    else:
-        raise ValueError("Not enough tickets available")
+## Checkout & Webhook Flow
+
+```mermaid
+flowchart LR
+    A["Buyer Checkout"] -->|"POST /api/payments/ticket-checkout-session/ + Idempotency-Key"| B["Stripe Checkout Session"]
+    B -->|"checkout.session.completed"| C["Stripe Webhook: Verify Signature & Enqueue"]
+    C --> D["Celery: process_checkout_session"]
+    D --> E{"DB Transaction (select_for_update)"}
+    E -->|"Already processed"| F["Exit Idempotently"]
+    E -->|"Insufficient stock"| G["Rollback & Mark FAILURE"]
+    E -->|"Stock available"| H["Decrement TicketType, Create RSVP, Mark SUCCESS"]
+    H -->|"transaction.on_commit"| I["Generate 1:1 QR Code & Send Ticket Email"]
 ```
 
-**Issuing the same ticket twice.** Stripe retries webhook deliveries, and users double-click.
-Checkout is a Celery task that looks for the transaction it was told about and refuses to move it
-out of `PENDING` more than once:
+<!-- Optional: add dashboard or ticket screenshots here -->
+<!-- ![Organizer Dashboard](docs/images/dashboard.png) -->
 
-```python
-transactions = Transaction.objects.filter(session_id=session_id, payment_status="PENDING")
-if not transactions.exists():
-    return {"status": "already_processed", "session_id": session_id}
-```
+## Quick Start
 
-The task is `autoretry_for=(Exception,)` with exponential backoff, `acks_late` and a hard time
-limit, so a dying worker loses the job back to the queue instead of losing the ticket.
+### Local (no Docker)
 
----
-
-## How a paid ticket is issued
-
-```
-Stripe Checkout  ──webhook──▶  process_checkout_session  (Celery, idempotent)
-                                 ├─ mark Transaction SUCCESS
-                                 ├─ create RSVP  (row-locked inventory decrement)
-                                 ├─ generate QR      (segno, 1:1 with the transaction)
-                                 ├─ render PDF       (WeasyPrint)
-                                 └─ send email
-```
-
-Each step is a task on its own queue, so a slow PDF render cannot delay a password reset.
-
-| Queue | Carries |
-|---|---|
-| `default` | checkout processing, refunds, analytics refresh |
-| `emails` | ticket delivery, reminders |
-| `heavy` | PDF rendering, bulk ticket generation, Stripe product sync |
-
-Workers run with `acks_late`, `reject_on_worker_lost`, a 240 s soft and 300 s hard limit.
-Beat closes finished events hourly and clears expired sessions daily.
-
-## Analytics without aggregating on every page load
-
-`EventAnalytics` and `TicketTypeAnalytics` are denormalized counters updated by a task whenever
-an RSVP or transaction changes, so the organizer dashboard reads one row instead of scanning the
-RSVP table. The parts that genuinely need history — twelve months of revenue, attendees and
-events — are three `TruncMonth` aggregates joined in memory, not a query per month.
-
-`RSVP` carries five composite indexes (`event + created_at`, `attendee + created_at`,
-`transaction_id`, `is_active + is_cancelled + is_attended`, `event + is_active`) because every
-dashboard and every check-in screen filters on them.
-
-## Stack
-
-| Layer | Choice |
-|---|---|
-| Web | Django 5.0, Django REST Framework, SimpleJWT, django-filter |
-| Data | PostgreSQL 15, Redis 7 (broker, result backend, cache) |
-| Async | Celery 5.3 + beat, django-celery-results, Flower |
-| Payments | Stripe Checkout, signed webhooks, refunds |
-| Documents | WeasyPrint (tickets), segno (QR) |
-| Server-rendered UI | Django templates, Bootstrap 5 (compiled from Sass), Bootstrap Icons |
-| Frontend | React 18 + Vite + Tailwind in [`eventflow-frontend`](https://github.com/rahulbiswas24680/eventflow-frontend) |
-| Ops | Docker Compose, Nginx, Gunicorn, DigitalOcean |
-
-## Run it
+Requires Python 3.12+. Uses SQLite, an in-process cache, database-backed sessions, console email, and eager Celery — no PostgreSQL, Redis, or SMTP server needed for day-to-day development.
 
 ```bash
-cp .env.example .env          # add Stripe test keys + webhook secret
-docker compose up --build     # web, db, redis, worker, beat, flower, redis-commander
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements/requirements.txt
+
+cp .env.example .env
+export DJANGO_SETTINGS_MODULE=rsvp.settings_local
+
+python manage.py migrate
+python manage.py seed_demo        # demo event + attendee
+python manage.py seed_events      # sample events across categories
+python manage.py createsuperuser
+python manage.py runserver
+```
+
+Open [http://localhost:8000/](http://localhost:8000/) (admin at [http://localhost:8000/admin/](http://localhost:8000/admin/)).
+
+> **Frontend assets:** Compiled CSS (`static/css/app.css`) is committed. If you edit `assets/scss/`, rebuild with `npm install && npm run build:css` (Node 18+).
+
+### Docker (full stack)
+
+Runs Django, PostgreSQL, Redis, Celery worker, Celery beat, Flower, and Redis Commander.
+
+```bash
+cp .env.example .env
+# Set DB_ENGINE=postgres and your Stripe test keys in .env
+docker compose up --build
 docker compose exec web python manage.py migrate
 docker compose exec web python manage.py createsuperuser
 ```
 
-- App: http://localhost:8000
-- Flower: http://localhost:5555
-- Redis Commander: http://localhost:8081
+## Running Tests
 
-CSS is compiled from Sass; run this after pulling (and during UI work):
+The test suite requires PostgreSQL to exercise row-level locking in concurrency tests (`pytest.ini` uses `rsvp.settings_test`). Point it at any PostgreSQL instance (for example on port `5432` or the Docker `db` service) via environment variables, then run:
 
 ```bash
-npm install
-npm run build:css   # writes static/css/app.css
-npm run watch:css   # rebuild on change
+export POSTGRES_TEST_DB=eventflow
+export POSTGRES_TEST_USER=postgres
+export POSTGRES_TEST_PASSWORD=postgres
+export POSTGRES_TEST_HOST=localhost
+export POSTGRES_TEST_PORT=5432
+
+python -m pytest -q
 ```
 
-Stripe webhooks locally:
+## Project Layout
 
-```bash
-stripe listen --forward-to localhost:8000/payments/webhook/
-```
-
-## Layout
-
-```
-events/          events, ticket types, dashboard, RSVP lifecycle, PDF tickets
+```text
+events/          events, ticket types, organizer dashboard, RSVP lifecycle, PDF tickets
 payments/        cart, Stripe checkout, transactions, webhook processing, refunds
 qr_codes/        QR generation and storage, bound 1:1 to a transaction
 analytics/       denormalized per-event and per-ticket counters, refresh tasks
-communication/   email, sessions, cleanup
+communication/   email delivery, sessions, cleanup tasks
 registration/    attendee signup
-rsvp/            project settings, Celery app, cache utilities, throttles
 user_profiles/   organizer and attendee profiles, role handling
 support/         contact and helpdesk
+rsvp/            Django settings, Celery app, cache utilities, throttles
+docs/            architecture and design notes
 ```
-
-## Status
-
-Feature-complete for the flows above; the test suite is still the next piece of work
-(`pytest` and `pytest-django` are wired up, the test modules are stubs). Known rough edges are
-tracked in issues.
 
 ## License
 
-Private project, published for review. All rights reserved.
+All rights reserved.
