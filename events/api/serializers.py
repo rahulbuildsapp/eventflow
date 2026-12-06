@@ -14,6 +14,7 @@ class EventImageSerializer(serializers.ModelSerializer):
 
 class EventSerializer(serializers.ModelSerializer):
     images = EventImageSerializer(many=True, read_only=True)
+    organizer = serializers.PrimaryKeyRelatedField(read_only=True)
 
     class Meta:
         model = Event
@@ -28,6 +29,7 @@ class EventSerializer(serializers.ModelSerializer):
 class EventDetailSerializer(serializers.ModelSerializer):
     images = EventImageSerializer(many=True, read_only=True)
     tickets_details = serializers.SerializerMethodField(read_only=True)
+    organizer = serializers.PrimaryKeyRelatedField(read_only=True)
 
     class Meta:
         model = Event

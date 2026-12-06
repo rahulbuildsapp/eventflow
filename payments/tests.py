@@ -4,7 +4,7 @@ from django.urls import reverse
 from django.utils import timezone
 from events.models import Event, TicketType, RSVP
 from payments.models import Transaction
-from payments.tasks import process_checkout_session
+from payments.tasks import InsufficientStockError, process_checkout_session
 from user_profiles.models import Organizer, Role
 from unittest.mock import patch
 
@@ -132,12 +132,16 @@ def test_process_checkout_session_fails_when_oversold(
         transaction_id='pi_test_oversold'
     )
 
-    with pytest.raises(ValueError, match="Not enough tickets available"):
+    with pytest.raises(InsufficientStockError, match="Not enough tickets available"):
         process_checkout_session(session_id)
 
     # Quantity should remain untouched due to transaction atomic rollback
     ticket_event.refresh_from_db()
     assert ticket_event.quantity_available == 1
+
+    # The PENDING row is terminal, so a redelivery cannot retry the purchase.
+    txn.refresh_from_db()
+    assert txn.payment_status == "FAILURE"
 
 
 @pytest.fixture
@@ -213,3 +217,176 @@ def test_free_rsvp_for_event_without_tickets(client, buyer_user, free_event):
     assert payload['redirect_url'] == reverse('preview-ticket', args=[payload['ticket_id']])
     assert TicketType.objects.filter(event=free_event, name='Free RSVP').exists()
     assert RSVP.objects.filter(event=free_event, attendee=buyer_user).exists()
+
+
+# ---------------------------------------------------------------------------
+# Idempotency, concurrency and authorization
+# ---------------------------------------------------------------------------
+
+import threading
+
+from django.db import connection
+
+
+@pytest.mark.django_db(transaction=True)
+@patch('qr_codes.tasks.generate_qr_code.delay')
+@patch('communication.tasks.mail_tasks.ticket_payment_user_mail.delay')
+def test_duplicate_delivery_creates_one_rsvp(mock_mail, mock_qr, buyer_user, ticket_event):
+    """Stripe retries the same webhook: the second run must be a no-op."""
+    session_id = 'cs_test_duplicate_delivery'
+    initial_qty = ticket_event.quantity_available
+    txn = Transaction.objects.create(
+        user=buyer_user,
+        ticket_type=ticket_event,
+        currency='INR',
+        amount=ticket_event.price,
+        quantity=2,
+        payment_status='PENDING',
+        session_id=session_id,
+        transaction_id='pi_duplicate_delivery',
+    )
+
+    first = process_checkout_session(session_id)
+    second = process_checkout_session(session_id)
+
+    assert first['status'] == 'success'
+    assert first['processed'] == 1
+    assert second['status'] == 'already_processed'
+
+    ticket_event.refresh_from_db()
+    assert ticket_event.quantity_available == initial_qty - 2
+    assert RSVP.objects.filter(transaction_id=txn.transaction_id).count() == 1
+    assert mock_qr.call_count == 1
+    assert mock_mail.call_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@patch('qr_codes.tasks.generate_qr_code.delay')
+@patch('communication.tasks.mail_tasks.ticket_payment_user_mail.delay')
+def test_concurrent_delivery_is_serialized(mock_mail, mock_qr, buyer_user, ticket_event):
+    """Two workers race on the same session; exactly one may succeed."""
+    session_id = 'cs_test_concurrent_delivery'
+    initial_qty = ticket_event.quantity_available
+    txn = Transaction.objects.create(
+        user=buyer_user,
+        ticket_type=ticket_event,
+        currency='INR',
+        amount=ticket_event.price,
+        quantity=2,
+        payment_status='PENDING',
+        session_id=session_id,
+        transaction_id='pi_concurrent_delivery',
+    )
+
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            results.append(process_checkout_session(session_id))
+        except Exception as exc:  # pragma: no cover - surfaced by assertion
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors, errors
+    assert sorted(result['status'] for result in results) == [
+        'already_processed',
+        'success',
+    ]
+
+    ticket_event.refresh_from_db()
+    assert ticket_event.quantity_available == initial_qty - 2
+    assert RSVP.objects.filter(transaction_id=txn.transaction_id).count() == 1
+
+
+@pytest.mark.django_db
+@patch('payments.tasks.process_checkout_session.delay')
+def test_webhook_rejects_bad_signature(mock_delay, client):
+    response = client.post(
+        reverse('stripe-webhook'),
+        data='{"type": "checkout.session.completed"}',
+        content_type='application/json',
+        HTTP_STRIPE_SIGNATURE='t=1,v1=not-a-real-signature',
+    )
+
+    assert response.status_code == 400
+    mock_delay.assert_not_called()
+
+
+@pytest.mark.django_db
+@patch('payments.api.views.stripe.checkout.Session.create')
+def test_checkout_is_idempotent_on_retry(mock_session_create, api_client, buyer_user, ticket_event):
+    """A double-click reuses the Stripe session and does not duplicate rows."""
+    mock_session_create.return_value = {
+        'id': 'cs_test_idempotent',
+        'url': 'https://stripe.test/cs_test_idempotent',
+    }
+    api_client.force_authenticate(user=buyer_user)
+    payload = {'tickets': [{'ticket_id': ticket_event.id, 'quantity': 2}]}
+
+    first = api_client.post(
+        reverse('ticket_payment'), data=payload, format='json',
+        HTTP_IDEMPOTENCY_KEY='checkout-key-123',
+    )
+    second = api_client.post(
+        reverse('ticket_payment'), data=payload, format='json',
+        HTTP_IDEMPOTENCY_KEY='checkout-key-123',
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert mock_session_create.call_count == 2
+    for call in mock_session_create.call_args_list:
+        assert call.kwargs['idempotency_key'] == 'checkout-key-123'
+
+    # Two HTTP requests, one Stripe session, one PENDING row.
+    assert Transaction.objects.filter(session_id='cs_test_idempotent').count() == 1
+
+
+@pytest.mark.django_db
+def test_transaction_list_is_scoped_to_request_user(api_client, buyer_user, ticket_event):
+    other_user = User.objects.create_user(
+        username='other_buyer', email='other@example.com', password='testpassword'
+    )
+    other_txn = Transaction.objects.create(
+        user=other_user,
+        ticket_type=ticket_event,
+        currency='INR',
+        amount=ticket_event.price,
+        quantity=1,
+        payment_status='SUCCESS',
+        session_id='cs_other_user',
+        transaction_id='pi_other_user',
+    )
+    my_txn = Transaction.objects.create(
+        user=buyer_user,
+        ticket_type=ticket_event,
+        currency='INR',
+        amount=ticket_event.price,
+        quantity=1,
+        payment_status='SUCCESS',
+        session_id='cs_my_user',
+        transaction_id='pi_my_user',
+    )
+
+    api_client.force_authenticate(user=buyer_user)
+    listing = api_client.get(reverse('transaction-list'))
+    assert listing.status_code == 200
+    assert [row['id'] for row in listing.data['results']] == [my_txn.id]
+
+    detail = api_client.get(reverse('transaction-detail', args=[other_txn.id]))
+    assert detail.status_code == 404
+
+
+@pytest.mark.django_db
+def test_transaction_list_requires_authentication(api_client, ticket_event):
+    response = api_client.get(reverse('transaction-list'))
+    assert response.status_code in (401, 403)

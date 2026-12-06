@@ -183,8 +183,10 @@ cython_debug/
 
 
 /media/
-/staticfiles
+/staticfiles/
+/.venv/
 
+/.notes/
 
 opencode.json
 stories.txt

@@ -7,15 +7,42 @@ from django.views.decorators.http import require_http_methods
 from drf_spectacular.utils import extend_schema
 from rest_framework import filters, generics, status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.permissions import (
+    SAFE_METHODS,
+    AllowAny,
+    BasePermission,
+    IsAuthenticated,
+)
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from events.models import RSVP, Event
+from user_profiles.models import Organizer
 
 from ..models import RSVP, Event, EventImage, TicketType
 from .serializers import (EventDetailSerializer, EventSerializer,
                           RSVPSerializer, TicketTypeSerializer)
+
+
+class IsOrganizerOrReadOnly(BasePermission):
+    """Public reads; only the event's organizer may write."""
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in SAFE_METHODS:
+            return True
+        organizer = getattr(obj, "organizer", None)
+        if organizer is None and hasattr(obj, "event"):
+            organizer = obj.event.organizer
+        return bool(organizer and organizer.user_id == request.user.id)
+
+
+class IsRSVPOwnerOrOrganizer(BasePermission):
+    """Attendees read their own RSVP; organizers manage RSVPs for their events."""
+
+    def has_object_permission(self, request, view, obj):
+        if obj.attendee_id == request.user.id:
+            return request.method in SAFE_METHODS
+        return obj.event.organizer.user_id == request.user.id
 
 
 class StandardResultsSetPagination(PageNumberPagination):
@@ -29,22 +56,56 @@ class EventListCreateView(generics.ListCreateAPIView):
     serializer_class = EventSerializer
     filter_backends = [filters.SearchFilter]
     search_fields = ['name', 'location', 'date']
-    permission_classes = [AllowAny]
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated()]
+        return [AllowAny()]
+
+    def perform_create(self, serializer):
+        organizer = Organizer.objects.filter(
+            user=self.request.user, is_active=True
+        ).first()
+        if organizer is None:
+            raise PermissionDenied("Create an organizer profile first.")
+        serializer.save(organizer=organizer)
 
 
 class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Event.objects.select_related('organizer').prefetch_related('images', 'tickettype_set', 'attendees')
     serializer_class = EventDetailSerializer
+    permission_classes = [IsOrganizerOrReadOnly]
 
 
 class TicketTypeListCreateView(generics.ListCreateAPIView):
     queryset = TicketType.objects.select_related('event').order_by("created_at")
     serializer_class = TicketTypeSerializer
 
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated()]
+        return [AllowAny()]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        event_id = self.request.query_params.get("event")
+        if event_id:
+            return queryset.filter(event_id=event_id)
+        if self.request.user.is_authenticated:
+            return queryset.filter(event__organizer__user=self.request.user)
+        return queryset.none()
+
+    def perform_create(self, serializer):
+        event = serializer.validated_data["event"]
+        if event.organizer.user_id != self.request.user.id:
+            raise PermissionDenied("You can only add tickets to your own events.")
+        serializer.save()
+
 
 class TicketTypeDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = TicketType.objects.select_related('event')
     serializer_class = TicketTypeSerializer
+    permission_classes = [IsOrganizerOrReadOnly]
 
 
 @extend_schema(
@@ -57,6 +118,10 @@ class RSVPListCreateView(generics.ListCreateAPIView):
     filter_backends = [filters.SearchFilter]
     pagination_class = StandardResultsSetPagination
     search_fields = ['attendee__username', 'attendee__email']
+    permission_classes = [IsAuthenticated]
+
+    def perform_create(self, serializer):
+        serializer.save(attendee=self.request.user)
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -116,8 +181,14 @@ class RSVPListCreateView(generics.ListCreateAPIView):
 
 
 class RSVPDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = RSVP.objects.all()
     serializer_class = RSVPSerializer
+    permission_classes = [IsAuthenticated, IsRSVPOwnerOrOrganizer]
+
+    def get_queryset(self):
+        user = self.request.user
+        return RSVP.objects.filter(
+            Q(attendee=user) | Q(event__organizer__user=user)
+        )
 
 
 @api_view(['PATCH'])

@@ -10,6 +10,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.paginator import Paginator
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Count, F, Min, Q, Sum, OuterRef, Subquery, Value, Max
+from django.db.models.functions import TruncMonth
 from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
@@ -27,6 +28,80 @@ from payments.models import Transaction
 
 from .api.serializers import EventDetailSerializer, EventSerializer
 from .models import RSVP, Event, EventImage, TicketType
+
+
+def _month_start(value, months_back):
+    """First day of the month ``months_back`` months before ``value``."""
+    year = value.year
+    month = value.month - months_back
+    while month <= 0:
+        month += 12
+        year -= 1
+    return value.replace(
+        year=year, month=month, day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+
+
+def monthly_growth_data(user, months=12):
+    """Events, attendees and revenue per month, oldest first.
+
+    Runs exactly three aggregate queries (one per series) regardless of how
+    many months are requested, so the dashboard and the chart endpoint share
+    one implementation instead of re-querying in a loop.
+    """
+    today = timezone.now()
+    start = _month_start(today, months - 1)
+
+    rsvp_by_month = (
+        RSVP.objects.filter(
+            event__organizer__user=user,
+            is_cancelled=False,
+            created_at__gte=start,
+        )
+        .annotate(month=TruncMonth("created_at"))
+        .values("month")
+        .annotate(attendees=Count("id"))
+    )
+    txn_by_month = (
+        Transaction.objects.filter(
+            ticket_type__event__organizer__user=user,
+            payment_status="SUCCESS",
+            created_at__gte=start,
+        )
+        .annotate(month=TruncMonth("created_at"))
+        .values("month")
+        .annotate(revenue=Sum(F("amount") * F("quantity")))
+    )
+    events_by_month = (
+        Event.objects.filter(organizer__user=user, created_at__gte=start)
+        .annotate(month=TruncMonth("created_at"))
+        .values("month")
+        .annotate(count=Count("id"))
+    )
+
+    rsvp_lookup = {
+        item["month"].strftime("%Y-%m"): item["attendees"] for item in rsvp_by_month
+    }
+    txn_lookup = {
+        item["month"].strftime("%Y-%m"): item["revenue"] for item in txn_by_month
+    }
+    event_lookup = {
+        item["month"].strftime("%Y-%m"): item["count"] for item in events_by_month
+    }
+
+    data = []
+    for months_back in range(months - 1, -1, -1):
+        month_date = _month_start(today, months_back)
+        key = month_date.strftime("%Y-%m")
+        data.append(
+            {
+                "month": month_date.strftime("%b %Y"),
+                "events": event_lookup.get(key, 0),
+                "attendees": rsvp_lookup.get(key, 0),
+                "revenue": float(txn_lookup.get(key) or 0),
+            }
+        )
+    return data
 
 
 @login_required
@@ -206,7 +281,6 @@ class OrganizerListView(LoginRequiredMixin, ListView):
 
     def get_queryset(self):
         qs = Organizer.objects.filter(user=self.request.user)
-        print(qs, self.request.user)
         return qs
 
 
@@ -426,15 +500,12 @@ def create_event(request):
                 is_active=True
             )
 
-            print(f"✅ Event created: {event.name} (ID: {event.id})")
 
             # Handle event images
             images = request.FILES.getlist('images')
-            print(f"📸 Processing {len(images)} event images")
             for image in images:
                 if image and image.size > 0:  # Check if file is valid
                     EventImage.objects.create(event=event, image=image)
-                    print(f"  ✓ Saved image: {image.name}")
 
             # Handle tickets - find all ticket indices
             ticket_indices = set()
@@ -443,7 +514,6 @@ def create_event(request):
                     index = key.split('_')[-1]
                     ticket_indices.add(index)
 
-            print(f"🎟️  Found {len(ticket_indices)} ticket(s) to process")
 
             # Create tickets
             tickets_created = 0
@@ -456,7 +526,6 @@ def create_event(request):
 
                 # Skip if ticket name is empty
                 if not ticket_name:
-                    print(f"  ⚠️  Skipping ticket {index} - no name")
                     continue
 
                 # Validate price
@@ -505,10 +574,8 @@ def create_event(request):
                         discount_code=discount_code if discount_code else None,
                         image=ticket_image if ticket_image and ticket_image.size > 0 else None
                     )
-                    print(f"  ✓ Created ticket: {ticket.name} - ₹{ticket.price} ({ticket.quantity_available} available)")
                     tickets_created += 1
                 except Exception as e:
-                    print(f"  ✗ Error creating ticket {ticket_name}: {str(e)}")
                     messages.error(request, f"Error creating ticket '{ticket_name}': {str(e)}")
                     event.delete()  # Rollback
                     return redirect('create-event')
@@ -523,7 +590,6 @@ def create_event(request):
             return redirect('event-detail', event.id)
 
         except Exception as e:
-            print(f"❌ Unexpected error creating event: {str(e)}")
             import traceback
             traceback.print_exc()
             messages.error(request, f"Error creating event: {str(e)}")
@@ -569,7 +635,6 @@ def update_event(request, pk):
 
     # Get event and verify ownership
     event = get_object_or_404(Event, pk=pk, organizer__user=request.user)
-    print('???', request.POST, request.FILES)
 
     # Handle both PUT requests and POST requests with _method=PUT
     if request.method == "POST":
@@ -684,7 +749,7 @@ def update_event(request, pk):
                             tickets_processed += 1
 
                     except (ValueError, Exception) as e:
-                        print(f"Error processing ticket {index}: {e}")
+                        pass
 
             # Delete tickets that were not updated (removed from form)
             for ticket_id in existing_ticket_ids:
@@ -695,7 +760,6 @@ def update_event(request, pk):
             return redirect('our-events')
 
         except Exception as e:
-            print(f"Error updating event: {e}")
             messages.error(request, f"Error updating event: {str(e)}")
             return redirect('update-event', pk=pk)
 
@@ -724,7 +788,6 @@ class OrganizerCreateView(LoginRequiredMixin, CreateView):
         return super().form_valid(form)
 
     def form_invalid(self, form):
-        print("❌ Form is invalid:", form.errors, form.non_field_errors())
         return super().form_invalid(form)
 
 
@@ -823,7 +886,6 @@ def dashboard(request):
     # Ensure user_profile is CustomUser instance
     user_profile = request.user
     today = timezone.now()
-    months_ago_12 = (today - timedelta(days=365)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     # Organizer Dashboard
     if getattr(user_profile, 'current_role', None) and user_profile.current_role.name == 'organizer':
@@ -906,59 +968,7 @@ def dashboard(request):
                 'conversion_rate': round(conversion_rate, 1)
             })
 
-        # Monthly Growth Chart Data - Optimized with single query using TruncMonth
-        from django.db.models.functions import TruncMonth
-
-        rsvp_by_month = RSVP.objects.filter(
-            event__organizer__user=request.user,
-            is_cancelled=False,
-            created_at__gte=months_ago_12
-        ).annotate(
-            month=TruncMonth('created_at')
-        ).values('month').annotate(
-            attendees=Count('id'),
-        ).order_by('month')
-
-        txn_by_month = Transaction.objects.filter(
-            ticket_type__event__organizer__user=request.user,
-            payment_status='SUCCESS',
-            created_at__gte=months_ago_12
-        ).annotate(
-            month=TruncMonth('created_at')
-        ).values('month').annotate(
-            revenue=Sum(F('amount') * F('quantity'))
-        ).order_by('month')
-
-        events_by_month = organized_events.filter(
-            created_at__gte=months_ago_12
-        ).annotate(
-            month=TruncMonth('created_at')
-        ).values('month').annotate(
-            count=Count('id')
-        ).order_by('month')
-
-        # Create lookup dicts for O(1) access
-        rsvp_lookup = {item['month'].strftime('%Y-%m'): item for item in rsvp_by_month}
-        txn_lookup = {item['month'].strftime('%Y-%m'): item for item in txn_by_month}
-        event_lookup = {item['month'].strftime('%Y-%m'): item for item in events_by_month}
-
-        monthly_data = []
-        for i in range(12):
-            month_date = (today - timedelta(days=30*i)).replace(day=1)
-            month_key = month_date.strftime('%Y-%m')
-
-            month_rsvp = rsvp_lookup.get(month_key, {})
-            month_txn = txn_lookup.get(month_key, {})
-            month_event = event_lookup.get(month_key, {})
-
-            monthly_data.append({
-                'month': month_date.strftime('%b %Y'),
-                'events': month_event.get('count', 0),
-                'attendees': month_rsvp.get('attendees', 0),
-                'revenue': float(month_txn.get('revenue', 0) or 0)
-            })
-
-        monthly_data.reverse()
+        monthly_data = monthly_growth_data(request.user, months=12)
 
         # Event Type Distribution (assuming 'category' field exists in Event model metadata)
         event_categories = organized_events.values('metadata__category').annotate(
@@ -1200,7 +1210,6 @@ def manage_attendees(request, event_id):
                             ticket_id=F('transaction__ticket_type__id'),
                             ticket_name=F('transaction__ticket_type__name')
                         ).distinct())
-    print(ticket_types)
     context = {
         'event': event,
         'ticket_types': ticket_types
@@ -1221,38 +1230,7 @@ def dashboard_chart_data(request):
         organized_events = Event.objects.filter(organizer__user=request.user)
 
         if chart_type == 'monthly_growth':
-            # Generate monthly growth data
-            today = timezone.now()
-            data = []
-
-            for i in range(12):
-                month_start = (today - timedelta(days=30*i)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                month_end = (month_start + timedelta(days=32)).replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
-
-                month_events = organized_events.filter(
-                    created_at__range=[month_start, month_end]
-                )
-                month_attendees = RSVP.objects.filter(
-                    event__organizer__user=request.user,
-                    created_at__range=[month_start, month_end],
-                    is_cancelled=False
-                ).count()
-
-                month_revenue = Transaction.objects.filter(
-                    ticket_type__event__organizer__user=request.user,
-                    payment_status='SUCCESS',
-                    created_at__range=[month_start, month_end],
-                ).aggregate(total=Sum(F('amount') * F('quantity')))['total'] or 0
-
-                data.append({
-                    'month': month_start.strftime('%b %Y'),
-                    'events': month_events.count(),
-                    'attendees': month_attendees,
-                    'revenue': month_revenue
-                })
-
-            data.reverse()
-            return JsonResponse({'data': data})
+            return JsonResponse({'data': monthly_growth_data(request.user, months=12)})
 
         elif chart_type == 'event_category_distribution':
             event_categories = organized_events.values('metadata__category').annotate(

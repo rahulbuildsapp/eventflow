@@ -7,7 +7,6 @@ from django.shortcuts import HttpResponse, redirect
 from django.urls import reverse
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import filters, generics, permissions, status
-from rest_framework.exceptions import NotAcceptable, NotFound
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -38,7 +37,6 @@ class EventsCheckoutAPIView(APIView):
         cart_items = request.session.get("cart", [])  # stored as [{id, quantity}, ...]
         if not cart_items:
             return Response({"error": "Cart is empty"}, status=status.HTTP_400_BAD_REQUEST)
-        print(cart_items)
         event = None
         tickets_data = []
         total_cost = 0
@@ -142,23 +140,47 @@ class FreeCheckoutApiView(APIView):
 
 
 class TransactionListCreateView(generics.ListCreateAPIView):
-    queryset = Transaction.objects.all()
     serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        # A buyer may only ever see their own transactions.
+        return Transaction.objects.filter(user=self.request.user).select_related(
+            "ticket_type__event", "rsvp"
+        )
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
 
 
 class TransactionDetailView(generics.RetrieveAPIView):
-    queryset = Transaction.objects.all()
     serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return Transaction.objects.filter(user=self.request.user).select_related(
+            "ticket_type__event", "rsvp"
+        )
 
 
 class TransactionOfOrganizerListCreateView(generics.ListCreateAPIView):
-    queryset = TransactionOfOrganizer.objects.all()
     serializer_class = TransactionOfOrganizerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return TransactionOfOrganizer.objects.filter(
+            event_bill__organizer__user=self.request.user
+        ).select_related("event_bill__organizer")
 
 
 class TransactionOfOrganizerDetailView(generics.RetrieveAPIView):
-    queryset = TransactionOfOrganizer.objects.all()
     serializer_class = TransactionOfOrganizerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return TransactionOfOrganizer.objects.filter(
+            event_bill__organizer__user=self.request.user
+        ).select_related("event_bill__organizer")
 
 
 class TicketCheckoutApiView(APIView):
@@ -177,65 +199,77 @@ class TicketCheckoutApiView(APIView):
     serializer_class = None
 
     def post(self, request, *args, **kwargs):
-        tickets_data = request.data['tickets']  # expecting a list
-        # if not isinstance(tickets_data, list) or not tickets_data:
-        #     raise NotAcceptable("Request must be a non-empty list of tickets.")
+        tickets_data = request.data.get("tickets")
+        if not isinstance(tickets_data, list) or not tickets_data:
+            return Response(
+                {"error": "Request must be a non-empty list of tickets."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Merge duplicate lines so one ticket type maps to one transaction row.
+        merged = {}
+        try:
+            for item in tickets_data:
+                ticket_id = int(item.get("ticket_id"))
+                quantity = int(item.get("quantity") or 0)
+                if quantity < 1:
+                    raise ValueError
+                merged[ticket_id] = merged.get(ticket_id, 0) + quantity
+        except (TypeError, ValueError):
+            return Response(
+                {"error": "Each ticket must have a ticket_id and a positive quantity."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         line_items = []
         transactions_to_create = []
 
+        for ticket_id, quantity in merged.items():
+            try:
+                ticket_obj = TicketType.objects.get(id=ticket_id)
+            except TicketType.DoesNotExist:
+                return Response(
+                    {"error": f"Ticket with id {ticket_id} not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if ticket_obj.quantity_available < quantity:
+                return Response(
+                    {"error": f"Not enough tickets available for {ticket_obj.name}. Only {ticket_obj.quantity_available} left."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if ticket_obj.price == 0:
+                return Response(
+                    {"error": "This order contains a free ticket. Please confirm it without payment."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if not ticket_obj.stripe_price_id:
+                return Response(
+                    {"error": f"Stripe price ID missing for ticket {ticket_id}."},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+
+            line_items.append(
+                {"price": ticket_obj.stripe_price_id, "quantity": quantity}
+            )
+            transactions_to_create.append(
+                Transaction(
+                    user=request.user,
+                    ticket_type=ticket_obj,
+                    currency="INR",
+                    amount=ticket_obj.price,
+                    quantity=quantity,
+                    payment_status="PENDING",
+                )
+            )
+
+        idempotency_key = request.headers.get(
+            "Idempotency-Key"
+        ) or self._cart_idempotency_key(request, merged)
+
         try:
-            for item in tickets_data:
-                ticket_id = item.get("ticket_id")
-                quantity = item.get("quantity")
-
-                if not (ticket_id and quantity):
-                    raise NotAcceptable("Each ticket must have ticket_id and quantity.")
-
-                try:
-                    ticket_obj = TicketType.objects.get(id=ticket_id)
-                except TicketType.DoesNotExist:
-                    raise NotFound(f"Ticket with id {ticket_id} not found.")
-
-                if ticket_obj.quantity_available < int(quantity):
-                    return Response(
-                        {"error": f"Not enough tickets available for {ticket_obj.name}. Only {ticket_obj.quantity_available} left."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-
-                if ticket_obj.price == 0:
-                    return Response(
-                        {"error": "This order contains a free ticket. Please confirm it without payment."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-
-                if not ticket_obj.stripe_price_id:
-                    return Response(
-                        {"error": f"Stripe price ID missing for ticket {ticket_id}."},
-                        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    )
-
-                # Build Stripe line item
-                line_items.append(
-                    {
-                        "price": ticket_obj.stripe_price_id,
-                        "quantity": quantity,
-                    }
-                )
-
-                # Prepare transaction entry
-                transactions_to_create.append(
-                    Transaction(
-                        user=request.user,
-                        ticket_type=ticket_obj,
-                        currency="INR",
-                        amount=ticket_obj.price,
-                        quantity=quantity,
-                        payment_status="PENDING",
-                    )
-                )
-
-            # Create Stripe checkout session
             checkout_session = stripe.checkout.Session.create(
                 line_items=line_items,
                 payment_method_types=["card"],
@@ -245,21 +279,39 @@ class TicketCheckoutApiView(APIView):
                 cancel_url=settings.SITE_URL + "/checkout/cancel",
                 client_reference_id=str(request.user.id),
                 metadata={"user_id": request.user.id},
+                idempotency_key=idempotency_key,
             )
-            print('checkout session url', settings.SITE_URL)
-            # Add Stripe session_id to each transaction and bulk create
-            for txn in transactions_to_create:
-                txn.session_id = checkout_session["id"]
-            Transaction.objects.bulk_create(transactions_to_create)
-
-        except stripe.error.StripeError as e:
-            print('stripe session error == ', e)
+        except stripe.error.StripeError:
             return Response(
                 {"error": "Something went wrong in payment session"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        return Response({"checkout_url": checkout_session.url})
+        session_id = checkout_session["id"]
+        # A retried request returns the same Stripe session; do not duplicate
+        # the PENDING rows or the webhook would create two RSVPs.
+        if not Transaction.objects.filter(session_id=session_id).exists():
+            for txn in transactions_to_create:
+                txn.session_id = session_id
+            Transaction.objects.bulk_create(transactions_to_create)
+
+        return Response({"checkout_url": checkout_session["url"]})
+
+    @staticmethod
+    def _cart_idempotency_key(request, merged):
+        """Stable fallback key for clients that do not send Idempotency-Key.
+
+        Bucketing by minute dedupes a double-click while still allowing the
+        same cart to be purchased again later.
+        """
+        import hashlib
+
+        from django.utils import timezone
+
+        bucket = int(timezone.now().timestamp() // 60)
+        cart = ",".join(f"{tid}:{qty}" for tid, qty in sorted(merged.items()))
+        raw = f"{request.user.id}|{cart}|{bucket}"
+        return "checkout-" + hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 @csrf_exempt
@@ -292,6 +344,11 @@ def stripe_webhook(request):
         session = event["data"]["object"]
         session_id = session.get("id")
         payment_intent = session.get("payment_intent")
+
+        # Async payment methods complete before the money has settled; let
+        # Stripe send checkout.session.async_payment_succeeded instead.
+        if session.get("payment_status") not in (None, "paid"):
+            return HttpResponse(status=200)
 
         user_id = session.get("client_reference_id") or session["metadata"].get("user_id")
 

@@ -11,7 +11,6 @@ def test_user_registration(
     url = reverse("signup")
 
     response = api_client.post(url, data=registration_payload, format="json")
-    print(response)
     assert response.status_code == 201
     assert "pranab has been registered" in response.data
 
@@ -27,7 +26,6 @@ def test_user_login(api_client, registered_user, login_payload):
     url = reverse("login")
 
     response = api_client.post(url, data=login_payload, format="json")
-    print(response)
     assert response.status_code == 200
     assert response.data["status"] == "success"
     assert "data" in response.data

@@ -4,4 +4,12 @@ logs/
 *.md
 .cache
 venv/
+.venv/
+bulk/venv/
+bulk/pgdata/
+bulk/media/
+node_modules/
+db.sqlite3
+.env
+eventflow.zip
 __pycache__/
